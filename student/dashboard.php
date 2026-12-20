@@ -11,7 +11,7 @@ if (!in_array($semester, ['first', 'second'], true)) {
 }
 
 $stmt = $conn->prepare(
-    "SELECT sub.name AS subject_name, m.quiz_assignment, m.participation, m.first_term, m.second_term, m.final
+    "SELECT sub.name AS subject_name, m.quiz_assignment, m.participation, m.first_term, m.final
      FROM subjects sub
      JOIN students st ON st.class_section_id IN (SELECT class_section_id FROM class_sections WHERE department_id = sub.department_id)
      LEFT JOIN marks m ON m.subject_id = sub.id AND m.student_id = st.id AND m.semester = ?
@@ -24,7 +24,7 @@ $rows = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
 
 // Only show subjects that actually have at least one mark entered for this student.
 $rows = array_values(array_filter($rows, function ($r) {
-    foreach (['quiz_assignment', 'participation', 'first_term', 'second_term', 'final'] as $f) {
+    foreach (array_keys(MARK_FIELDS) as $f) {
         if ($r[$f] !== null) return true;
     }
     return false;
@@ -55,28 +55,22 @@ require __DIR__ . '/../includes/sidebar.php';
       <thead>
         <tr>
           <th>Subject</th>
-          <th>Quiz (/10)</th>
-          <th>Participation (/10)</th>
-          <th>1st Term (/20)</th>
-          <th>2nd Term (/20)</th>
-          <th>Final (/60)</th>
-          <th>Total</th>
+          <?php foreach (MARK_FIELDS as $field => $meta): ?>
+            <th><?= h(mark_field_header($field)) ?></th>
+          <?php endforeach; ?>
+          <th>Total (/<?= h(format_mark(marks_grand_max())) ?>)</th>
         </tr>
       </thead>
       <tbody>
         <?php foreach ($rows as $r):
-          $fields = [$r['quiz_assignment'], $r['participation'], $r['first_term'], $r['second_term'], $r['final']];
-          $graded = array_filter($fields, fn($v) => $v !== null);
-          $total = $graded ? array_sum($graded) : null;
+          $total = marks_total($r);
         ?>
           <tr>
             <td class="fw-semibold"><?= h($r['subject_name']) ?></td>
-            <td><?= $r['quiz_assignment'] !== null ? h((string)$r['quiz_assignment']) : '—' ?></td>
-            <td><?= $r['participation'] !== null ? h((string)$r['participation']) : '—' ?></td>
-            <td><?= $r['first_term'] !== null ? h((string)$r['first_term']) : '—' ?></td>
-            <td><?= $r['second_term'] !== null ? h((string)$r['second_term']) : '—' ?></td>
-            <td><?= $r['final'] !== null ? h((string)$r['final']) : '—' ?></td>
-            <td class="fw-bold"><?= $total !== null ? h((string)$total) : '—' ?></td>
+            <?php foreach (MARK_FIELDS as $field => $meta): ?>
+              <td><?= $r[$field] !== null ? h(format_mark($r[$field])) : '—' ?></td>
+            <?php endforeach; ?>
+            <td class="fw-bold"><?= $total !== null ? h(format_mark($total)) : '—' ?></td>
           </tr>
         <?php endforeach; ?>
       </tbody>
