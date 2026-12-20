@@ -362,54 +362,271 @@ function marks_for_section(mysqli $conn, int $classSectionId, int $subjectId, st
     return $byStudent;
 }
 
-/** Insert or update the 5 mark fields for one student/subject/semester (upsert). */
-function save_student_marks(mysqli $conn, int $studentId, int $subjectId, string $semester, array $marks, ?int $teacherId): void
-{
-    $sql = "INSERT INTO marks (student_id, subject_id, semester, quiz_assignment, participation, first_term, second_term, final, updated_by_teacher_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE
-                quiz_assignment = VALUES(quiz_assignment),
-                participation = VALUES(participation),
-                first_term = VALUES(first_term),
-                second_term = VALUES(second_term),
-                final = VALUES(final),
-                updated_by_teacher_id = VALUES(updated_by_teacher_id)";
-    $stmt = $conn->prepare($sql);
-    $stmt->bind_param(
-        'iisdddddi',
-        $studentId,
-        $subjectId,
-        $semester,
-        $marks['quiz_assignment'],
-        $marks['participation'],
-        $marks['first_term'],
-        $marks['second_term'],
-        $marks['final'],
-        $teacherId
-    );
-    $stmt->execute();
-}
+/**
+ * The mark columns a teacher fills in, IN THE ORDER THEY APPEAR on screen and
+ * in Excel, with each column's maximum. They add up to 100.
+ *
+ * To change the layout later (reorder, rename, change a maximum) edit only this
+ * list — the entry form, live totals, student view, Excel export and import all
+ * read from it. (The old `second_term` database column is no longer used; it is
+ * left in the table so existing data is never lost.)
+ */
+const MARK_FIELDS = [
+    'quiz_assignment' => ['label' => 'Quiz',          'max' => 10],
+    'first_term'      => ['label' => '1st Term',      'max' => 20],
+    'participation'   => ['label' => 'Participation', 'max' => 10],
+    'final'           => ['label' => 'Final',         'max' => 60],
+];
 
 /** Max possible value for each mark column (used for input limits, header labels, and clamping). */
 const MARK_FIELD_MAX = [
     'quiz_assignment' => 10,
-    'participation'   => 10,
     'first_term'      => 20,
-    'second_term'     => 20,
+    'participation'   => 10,
     'final'           => 60,
 ];
 
-/** Parse a mark form field into a float|null, clamped to 0-$max. Blank input stays null (not yet graded). */
+/** Sum of all the column maximums (100). */
+function marks_grand_max(): float
+{
+    return (float)array_sum(MARK_FIELD_MAX);
+}
+
+/** Header text for a mark column, e.g. "1st Term (/20)". */
+function mark_field_header(string $field): string
+{
+    return MARK_FIELDS[$field]['label'] . ' (/' . MARK_FIELDS[$field]['max'] . ')';
+}
+
+/** Total of one student's marks for a subject, or null when nothing has been graded yet.
+ *  Blank columns count as "not graded yet" and are simply left out of the sum. */
+function marks_total(?array $row): ?float
+{
+    if (!$row) {
+        return null;
+    }
+    $sum = 0.0;
+    $any = false;
+    foreach (array_keys(MARK_FIELDS) as $field) {
+        if (isset($row[$field]) && $row[$field] !== null && $row[$field] !== '') {
+            $sum += (float)$row[$field];
+            $any = true;
+        }
+    }
+    return $any ? $sum : null;
+}
+
+/** Shows a mark/total without ugly trailing zeros: 7.00 -> "7", 7.50 -> "7.5". */
+function format_mark($value): string
+{
+    if ($value === null || $value === '') {
+        return '';
+    }
+    $s = number_format((float)$value, 2, '.', '');
+    return rtrim(rtrim($s, '0'), '.');
+}
+
+/** Insert or update the mark fields for one student/subject/semester (upsert).
+ *  A null mark clears that column. Returns false if the database rejected the write. */
+function save_student_marks(mysqli $conn, int $studentId, int $subjectId, string $semester, array $marks, ?int $teacherId): bool
+{
+    $sql = "INSERT INTO marks (student_id, subject_id, semester, quiz_assignment, first_term, participation, final, updated_by_teacher_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                quiz_assignment = VALUES(quiz_assignment),
+                first_term = VALUES(first_term),
+                participation = VALUES(participation),
+                final = VALUES(final),
+                updated_by_teacher_id = VALUES(updated_by_teacher_id)";
+    $stmt = $conn->prepare($sql);
+    $stmt->bind_param(
+        'iisddddi',
+        $studentId,
+        $subjectId,
+        $semester,
+        $marks['quiz_assignment'],
+        $marks['first_term'],
+        $marks['participation'],
+        $marks['final'],
+        $teacherId
+    );
+    $ok = $stmt->execute();
+    $stmt->close();
+    return $ok;
+}
+
+/** Same as save_student_marks(), but a null mark means "leave what is already
+ *  stored alone" instead of clearing it. Used by the Excel import, where an
+ *  empty cell must never wipe a mark that is already in the system. */
+function save_student_marks_keep_blanks(mysqli $conn, int $studentId, int $subjectId, string $semester, array $marks): bool
+{
+    $sql = "INSERT INTO marks (student_id, subject_id, semester, quiz_assignment, first_term, participation, final, updated_by_teacher_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+            ON DUPLICATE KEY UPDATE
+                quiz_assignment = COALESCE(VALUES(quiz_assignment), quiz_assignment),
+                first_term = COALESCE(VALUES(first_term), first_term),
+                participation = COALESCE(VALUES(participation), participation),
+                final = COALESCE(VALUES(final), final),
+                updated_by_teacher_id = NULL";
+    $stmt = $conn->prepare($sql);
+    $stmt->bind_param(
+        'iisdddd',
+        $studentId,
+        $subjectId,
+        $semester,
+        $marks['quiz_assignment'],
+        $marks['first_term'],
+        $marks['participation'],
+        $marks['final']
+    );
+    $ok = $stmt->execute();
+    $stmt->close();
+    return $ok;
+}
+
+/** Turns whatever a person typed or pasted into a plain "12.5" style string:
+ *  Kurdish/Arabic/Persian digits (٠-٩, ۰-۹), the Arabic decimal mark (٫) and a
+ *  decimal comma (7,5) are all understood, and stray spaces are dropped. */
+function normalize_mark_text(string $raw): string
+{
+    $raw = strtr($raw, [
+        '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4', '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+        '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4', '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+        '٫' => '.', '٬' => '', ',' => '.', '،' => '.',
+    ]);
+    // Invisible direction marks / non-breaking spaces are common when pasting from Arabic text.
+    $raw = str_replace(["\xC2\xA0", "\xE2\x80\x8B", "\xE2\x80\x8E", "\xE2\x80\x8F", "\xEF\xBB\xBF"], '', $raw);
+    $raw = preg_replace('/[\x{202A}-\x{202E}]/u', '', $raw) ?? $raw;
+    return preg_replace('/\s+/u', '', $raw) ?? $raw;
+}
+
+/** Strict parser for one mark cell. Returns [value|null, error|null]:
+ *  - blank input            -> [null, null]   (not graded yet — fine)
+ *  - a valid number 0..$max -> [float, null]
+ *  - anything else          -> [null, "why"]  (the caller must report it; it is
+ *                              never silently turned into "empty"). */
+function parse_mark_checked(?string $raw, float $max): array
+{
+    if ($raw === null) {
+        return [null, null];
+    }
+    $text = normalize_mark_text($raw);
+    if ($text === '') {
+        return [null, null];
+    }
+    if (!preg_match('/^\d+(\.\d+)?$|^\.\d+$/', $text)) {
+        return [null, 'is not a number'];
+    }
+    $val = (float)$text;
+    if ($val > $max) {
+        return [null, 'is higher than the maximum of ' . format_mark($max)];
+    }
+    return [round($val, 2), null];
+}
+
+/** Lenient parser kept for older callers: blank or invalid -> null, otherwise clamped to 0-$max.
+ *  (Understands Kurdish/Arabic digits and decimal commas.) */
 function parse_mark(?string $raw, float $max = 100): ?float
 {
-    if ($raw === null || trim($raw) === '') {
+    [$value, $error] = parse_mark_checked($raw, PHP_FLOAT_MAX);
+    if ($value === null) {
         return null;
     }
-    if (!is_numeric($raw)) {
-        return null;
+    return max(0, min($max, $value));
+}
+
+/**
+ * Handles a submitted marks-entry form (used by both the admin and the teacher
+ * page, so they can never behave differently). The caller has ALREADY checked
+ * that the person may edit this class section + subject.
+ *
+ * Nothing is saved "quietly": every student row is checked, and the result says
+ * exactly how many were stored, which students had a bad value (and what), and
+ * whether the browser sent fewer students than the class has (which happens when
+ * the server's max_input_vars limit cuts a big form off).
+ *
+ * @return array{saved:int, expected:int, received:int, problems:string[], failed:int}
+ */
+function process_marks_submission(mysqli $conn, int $classSectionId, int $subjectId, string $semester, ?int $teacherId): array
+{
+    $studentIds = is_array($_POST['student_id'] ?? null) ? $_POST['student_id'] : [];
+    $inSection = student_ids_in_section($conn, $classSectionId);
+    $names = [];
+    foreach (students_in_section($conn, $classSectionId) as $st) {
+        $names[(int)$st['id']] = student_full_name($st);
     }
-    $val = (float)$raw;
-    return max(0, min($max, $val));
+
+    $saved = 0;
+    $failed = 0;
+    $problems = [];
+    $received = 0;
+
+    foreach ($studentIds as $studentId) {
+        $studentId = (int)$studentId;
+        // Only students who really sit in this class can be written to — a
+        // tampered form must never touch another class's (or institute's) marks.
+        if (!isset($inSection[$studentId])) {
+            continue;
+        }
+        $received++;
+
+        $marks = [];
+        $rowProblems = [];
+        foreach (MARK_FIELDS as $field => $meta) {
+            $rawValue = $_POST[$field][$studentId] ?? null;
+            [$value, $error] = parse_mark_checked(is_scalar($rawValue) ? (string)$rawValue : null, (float)$meta['max']);
+            if ($error !== null) {
+                $rowProblems[] = $meta['label'] . ' "' . trim((string)$rawValue) . '" ' . $error;
+            }
+            $marks[$field] = $value;
+        }
+
+        if ($rowProblems) {
+            // Don't store half of a row that has a typo in it — the teacher fixes it and saves again.
+            $problems[] = ($names[$studentId] ?? ('#' . $studentId)) . ': ' . implode('; ', $rowProblems);
+            continue;
+        }
+
+        if (save_student_marks($conn, $studentId, $subjectId, $semester, $marks, $teacherId)) {
+            $saved++;
+        } else {
+            $failed++;
+        }
+    }
+
+    return [
+        'saved' => $saved,
+        'expected' => count($names),
+        'received' => $received,
+        'problems' => $problems,
+        'failed' => $failed,
+    ];
+}
+
+/** Turns process_marks_submission()'s result into the flash message shown to the person. */
+function marks_submission_flash(array $r): void
+{
+    if ($r['received'] < $r['expected']) {
+        $limit = (int)ini_get('max_input_vars');
+        flash_set('danger',
+            'Only ' . $r['received'] . ' of ' . $r['expected'] . ' students reached the server, so the rest were NOT saved'
+            . ($r['saved'] ? ' (' . $r['saved'] . ' saved)' : '')
+            . '. The server limits how many form fields one page can send (max_input_vars is ' . $limit . '). Ask your hosting admin to raise it (e.g. 5000), or save a smaller class.');
+        return;
+    }
+    if ($r['failed']) {
+        flash_set('danger', $r['failed'] . ' student(s) could not be saved because of a database error. ' . $r['saved'] . ' saved.');
+        return;
+    }
+    if ($r['problems']) {
+        $shown = array_slice($r['problems'], 0, 8);
+        $more = count($r['problems']) - count($shown);
+        flash_set('warning',
+            $r['saved'] . ' student(s) saved. These were NOT saved — please correct and save again: '
+            . implode(' | ', $shown) . ($more > 0 ? " | …and $more more" : ''));
+        return;
+    }
+    flash_set('success', 'Marks saved.' . ($r['saved'] ? ' (' . $r['saved'] . ' students)' : ''));
 }
 
 /* ---------------------- Attendance ---------------------- */
