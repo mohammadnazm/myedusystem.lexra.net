@@ -27,26 +27,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    // Only students who are really in this class can be written to — a tampered
-    // form must never be able to touch another class's (or institute's) marks.
-    $studentIds = is_array($_POST['student_id'] ?? null) ? $_POST['student_id'] : [];
-    $inSection = student_ids_in_section($conn, $classSectionId);
-    foreach ($studentIds as $studentId) {
-        $studentId = (int)$studentId;
-        if (!isset($inSection[$studentId])) {
-            continue;
-        }
-        $marks = [
-            'quiz_assignment' => parse_mark($_POST['quiz_assignment'][$studentId] ?? null, MARK_FIELD_MAX['quiz_assignment']),
-            'participation'   => parse_mark($_POST['participation'][$studentId] ?? null, MARK_FIELD_MAX['participation']),
-            'first_term'      => parse_mark($_POST['first_term'][$studentId] ?? null, MARK_FIELD_MAX['first_term']),
-            'second_term'     => parse_mark($_POST['second_term'][$studentId] ?? null, MARK_FIELD_MAX['second_term']),
-            'final'           => parse_mark($_POST['final'][$studentId] ?? null, MARK_FIELD_MAX['final']),
-        ];
-        save_student_marks($conn, $studentId, $subjectId, $semester, $marks, $teacherId);
+    // Validates every row, saves what is valid, and reports honestly what was (not) stored.
+    $result = process_marks_submission($conn, $classSectionId, $subjectId, $semester, $teacherId);
+    if ($result['saved'] > 0) {
+        log_activity($conn, current_institute_id(), 'teacher', $teacherId, current_user_name(), "Saved marks for section #$classSectionId / subject #$subjectId ($semester term)");
     }
-    log_activity($conn, current_institute_id(), 'teacher', $teacherId, current_user_name(), "Saved marks for section #$classSectionId / subject #$subjectId ($semester term)");
-    flash_set('success', 'Marks saved.');
+    marks_submission_flash($result);
     header('Location: ' . base_url('teacher/marks.php') . "?section=$classSectionId&subject=$subjectId&semester=$semester");
     exit;
 }
@@ -117,45 +103,7 @@ require __DIR__ . '/../includes/sidebar.php';
     <?php if (!$students): ?>
       <div class="empty-state"><i class="bi bi-people"></i>No students in this class yet.</div>
     <?php else: ?>
-      <form method="post">
-        <?= csrf_field() ?>
-        <input type="hidden" name="class_section_id" value="<?= $classSectionId ?>">
-        <input type="hidden" name="subject_id" value="<?= $subjectId ?>">
-        <input type="hidden" name="semester" value="<?= h($semester) ?>">
-        <div class="table-responsive table-scroll">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Student</th>
-                <th>Quiz (/10)</th>
-                <th>Participation (/10)</th>
-                <th>1st Term (/20)</th>
-                <th>2nd Term (/20)</th>
-                <th>Final (/60)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <?php foreach ($students as $st):
-                $existing = $existingMarks[$st['id']] ?? null; ?>
-                <tr>
-                  <td class="fw-semibold">
-                    <?= h(student_full_name($st)) ?>
-                    <input type="hidden" name="student_id[]" value="<?= (int)$st['id'] ?>">
-                  </td>
-                  <?php foreach (['quiz_assignment', 'participation', 'first_term', 'second_term', 'final'] as $field): ?>
-                    <td>
-                      <input type="number" step="0.01" min="0" max="<?= MARK_FIELD_MAX[$field] ?>" class="form-control form-control-sm mark-input"
-                             name="<?= $field ?>[<?= (int)$st['id'] ?>]"
-                             value="<?= $existing && $existing[$field] !== null ? h((string)$existing[$field]) : '' ?>">
-                    </td>
-                  <?php endforeach; ?>
-                </tr>
-              <?php endforeach; ?>
-            </tbody>
-          </table>
-        </div>
-        <button type="submit" class="btn btn-brand mt-2"><i class="bi bi-save me-1"></i>Save all marks</button>
-      </form>
+      <?php require __DIR__ . '/../includes/marks_form.php'; ?>
     <?php endif; ?>
   </div>
 <?php endif; ?>
